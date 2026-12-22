@@ -1,0 +1,586 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GraviTrax Blocks – Test</title>
+<style>
+  :root { --bg:#f6f4ef; --ink:#222; --accent:#c8501e; --line:#d9d4c8; }
+  * { box-sizing: border-box; }
+  html, body { height:100%; margin:0; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; color:var(--ink); background:var(--bg); }
+  #app { display:grid; grid-template-rows:auto 1fr; height:100%; }
+  header { display:flex; flex-wrap:wrap; gap:8px; align-items:center; padding:8px 12px; border-bottom:1px solid var(--line); background:#fff; }
+  header h1 { font-size:16px; margin:0 8px 0 0; }
+  button, select { font:inherit; padding:6px 12px; border:1px solid var(--line); border-radius:8px; background:#fff; color:var(--ink); }
+  .sep { width:1px; height:24px; background:var(--line); margin:0 4px; }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  button:disabled { opacity:.45; }
+  #status { margin-left:auto; font-size:13px; padding:4px 10px; border-radius:999px; background:#eee; }
+  #status.on { background:#dff3df; }
+  main { display:grid; grid-template-columns: 1fr 300px; min-height:0; }
+  #blocklyDiv { min-height:0; }
+  aside { border-left:1px solid var(--line); background:#fff; display:flex; flex-direction:column; min-height:0; }
+  aside h2 { font-size:13px; margin:0; padding:8px 12px; border-bottom:1px solid var(--line); text-transform:uppercase; letter-spacing:.04em; color:#666; }
+  #sim { padding:8px 12px; border-bottom:1px solid var(--line); display:none; }
+  #sim.show { display:block; }
+  #sim .row { display:flex; gap:6px; margin-top:6px; }
+  #sim .row select { flex:1; min-width:0; }
+  #log { flex:1; overflow:auto; padding:8px 12px; font:12px/1.5 ui-monospace, Menlo, monospace; white-space:pre-wrap; }
+  #hint { padding:8px 12px; font-size:14px; line-height:1.5; border-bottom:1px solid var(--line); background:#fffbe9; max-height:42vh; overflow:auto; }
+  #hint b { color:var(--accent); }
+  #hint p { margin:0 0 6px; }
+  .tx { color:#0a5; } .rx { color:#06c; } .err { color:#c00; } .info { color:#666; }
+  @media (max-width: 760px) { main { grid-template-columns: 1fr; grid-template-rows: 1fr 200px; } aside { border-left:0; border-top:1px solid var(--line); } }
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <h1>GraviTrax Blocks</h1>
+    <select id="mode" title="Verbindung">
+      <option value="sim">Simulation</option>
+      <option value="ble">Bluetooth (Connect-Stein)</option>
+    </select>
+    <button id="btnConnect">Verbinden</button>
+    <button id="btnRun" class="primary">▶ Start</button>
+    <button id="btnStop" disabled>■ Stopp</button>
+    <span class="sep"></span>
+    <select id="exampleList" title="Lernbeispiele"><option value="">📚 Beispiel laden …</option></select>
+    <select id="progList" title="Gespeicherte Programme"><option value="">– Programm –</option></select>
+    <button id="btnSave" title="Unter einem Namen im Browser speichern">Speichern</button>
+    <button id="btnLoad" title="Ausgewähltes Programm laden">Laden</button>
+    <button id="btnDelete" title="Ausgewähltes Programm löschen">Löschen</button>
+    <button id="btnExport" title="Als Datei herunterladen">⬇ Datei</button>
+    <button id="btnImport" title="Aus Datei laden">⬆ Datei</button>
+    <input type="file" id="fileImport" accept=".json,application/json" hidden>
+    <span id="status">nicht verbunden</span>
+  </header>
+  <main>
+    <div id="blocklyDiv"></div>
+    <aside>
+      <div id="sim">
+        <strong style="font-size:13px">Signal simulieren (Empfang)</strong>
+        <div class="row"><select id="simStone" style="flex:1"></select></div>
+        <div class="row">
+          <select id="simStatus"></select>
+          <select id="simColor"></select>
+        </div>
+        <div class="row"><button id="btnSimSend" style="flex:1">Signal „empfangen“</button></div>
+      </div>
+      <div id="hintBox" style="display:none">
+        <h2>Erklärung</h2>
+        <div id="hint"></div>
+      </div>
+      <h2>Protokoll</h2>
+      <div id="log"></div>
+    </aside>
+  </main>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/blockly@11.2.2/blockly_compressed.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/blockly@11.2.2/blocks_compressed.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/blockly@11.2.2/javascript_compressed.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/blockly@11.2.2/msg/de.js"></script>
+<script>
+"use strict";
+
+/* ============================================================
+   1. Konstanten (aus der Ravensburger-Bibliothek gravitrax_constants.py)
+   ============================================================ */
+// Status beim SENDEN: welche Empfänger-Steine sollen reagieren
+const STATUS = [
+  ["Alle", "0"], ["Starter", "1"], ["Switch", "2"], ["Bridge (ungeklärt)", "3"],
+  ["Sound", "4"], ["Lever", "6"], ["Cannon", "7"]
+];
+// Status beim EMPFANGEN: zusätzlich Zusatzinformationen, die Steine melden (Werte aus der Ravensburger-Bibliothek)
+const RX_STATUS = STATUS.concat([
+  ["Starter: von Hand ausgelöst", "202"], ["Cannon: schwacher Schuss", "208"],
+  ["Color Detector: silber", "209"], ["Color Detector: gold", "210"]
+]);
+// Absender-Typ eines empfangenen Signals (Stone-ID)
+const STONES = [
+  ["beliebig", "0"], ["Trigger", "1"], ["Finish Trigger", "2"],
+  ["Starter", "4"], ["Controller", "5"], ["Connect (Bridge)", "6"], ["Color Detector", "8"], ["Cannon", "10"]
+];
+const COLORS = [["rot", "1"], ["grün", "2"], ["blau", "3"]];
+const STATUS_NAME = Object.fromEntries(RX_STATUS.map(([n, v]) => [+v, n]));
+const STONE_NAME = Object.fromEntries(STONES.map(([n, v]) => [+v, n]));
+const stoneName = v => STONE_NAME[v] ?? ("Stein " + v);
+const rxText = (stone, status, color) =>
+  `EMPFANGEN  von ${stoneName(stone)} · ${STATUS_NAME[status] ?? ("Status " + status)} / ${COLOR_NAME[color] ?? ("Farbe " + color)}`;
+const COLOR_NAME = Object.fromEntries(COLORS.map(([n, v]) => [+v, n]));
+
+const BLE = {
+  deviceName: "GravitraxConnect",
+  uuidWrite:  "0000ff02-0000-1000-8000-00805f9b34fb",
+  uuidNotif:  "0000ff03-0000-1000-8000-00805f9b34fb",
+  // Die Service-UUID steht nicht in der Ravensburger-Bibliothek.
+  // Web Bluetooth braucht sie vorab, daher probieren wir mögliche Kandidaten.
+  candidateServices: [
+    0xff00, 0xff01, 0xff02, 0xff03, 0xff04, 0xff05, 0xff10, 0xff12,
+    0xffe0, 0xffe1, 0xfff0, 0xfff1, 0xfe00, 0xfe01, 0xfee0
+  ].map(n => "0000" + n.toString(16).padStart(4, "0") + "-0000-1000-8000-00805f9b34fb"),
+  header: 19, resends: 12
+};
+
+/* ============================================================
+   2. Verbindungs-Schicht (austauschbar): Simulation oder Bluetooth
+      Schnittstelle: connect(), disconnect(), send(status,color), onSignal = fn
+   ============================================================ */
+class SimBridge {
+  constructor(log) { this.log = log; this.onSignal = null; this.connected = false; }
+  async connect() { this.connected = true; this.log("info", "Simulation bereit."); }
+  async disconnect() { this.connected = false; }
+  async send(status, color) {
+    this.log("tx", `SENDE  ${STATUS_NAME[status]} / ${COLOR_NAME[color]}`);
+    await new Promise(r => setTimeout(r, 120));  // wie echtes Senden: kurze Dauer
+  }
+  inject(status, color, stone) {
+    this.log("rx", rxText(stone, status, color));
+    if (this.onSignal) this.onSignal(status, color, stone);
+  }
+}
+
+class BleBridge {
+  constructor(log) {
+    this.log = log; this.onSignal = null; this.connected = false;
+    this.dev = null; this.wr = null; this.nid = 0; this.seen = [];
+    this.onDisconnect = null;
+  }
+  async connect() {
+    if (!navigator.bluetooth) {
+      throw new Error("Dieser Browser unterstützt kein Web Bluetooth (Chrome am Mac/Android oder Bluefy am iPad verwenden).");
+    }
+    this.dev = await navigator.bluetooth.requestDevice({
+      filters: [{ name: BLE.deviceName }],
+      optionalServices: BLE.candidateServices
+    });
+    this.dev.addEventListener("gattserverdisconnected", () => {
+      this.connected = false;
+      this.log("err", "Verbindung getrennt.");
+      if (this.onDisconnect) this.onDisconnect();
+    });
+    const server = await this.dev.gatt.connect();
+    const services = await server.getPrimaryServices();
+    this.log("info", "Gefundene Services: " + (services.map(s => s.uuid).join(", ") || "keine"));
+    let notif = null;
+    for (const s of services) {
+      try { this.wr = await s.getCharacteristic(BLE.uuidWrite); notif = await s.getCharacteristic(BLE.uuidNotif); break; }
+      catch (e) { /* nächster Service */ }
+    }
+    if (!this.wr) {
+      throw new Error("Schreib-Characteristic ff02 nicht gefunden. Die Service-UUID des Connect-Steins ist wohl nicht in der Kandidatenliste (BLE.candidateServices).");
+    }
+    notif.addEventListener("characteristicvaluechanged", e => this._onNotif(e.target.value));
+    await notif.startNotifications();
+    this.connected = true;
+    this.log("info", "Verbunden mit " + (this.dev.name || "Connect"));
+  }
+  async disconnect() { if (this.dev && this.dev.gatt.connected) this.dev.gatt.disconnect(); this.connected = false; }
+  async send(status, color) {
+    const reserved = Math.floor(Math.random() * 255);
+    const id = this.nid; this.nid = (this.nid + 1) % 256;
+    const stone = 6; // Bridge
+    const cs = (BLE.header + stone + status + reserved + id) % 256;
+    const data = Uint8Array.from([BLE.header, stone, status, reserved, id, cs, color]);
+    this.log("tx", `SENDE  ${STATUS_NAME[status]} / ${COLOR_NAME[color]}`);
+    const noResp = this.wr.properties.writeWithoutResponse;
+    for (let i = 0; i < BLE.resends; i++) {
+      if (noResp) await this.wr.writeValueWithoutResponse(data); else await this.wr.writeValue(data);
+    }
+  }
+  _onNotif(view) {
+    const bytes = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+    const hex = Array.from(bytes, b => b.toString(16).padStart(2, "0")).join(" ");
+    const matches = hex.match(/13(?: [0-9a-f]{2}){6}/g) || [];
+    for (const m of matches) {
+      if (this.seen.includes(m)) continue;          // Duplikate (Mehrfachsendung) ignorieren
+      this.seen.push(m); if (this.seen.length > 12) this.seen.shift();
+      const p = m.split(" ").map(h => parseInt(h, 16));
+      const stone = p[1], status = p[2], color = p[6];
+      this.log("rx", rxText(stone, status, color));
+      if (this.onSignal) this.onSignal(status, color, stone);
+    }
+  }
+}
+
+/* ============================================================
+   3. Laufzeit für die Blockprogramme
+   ============================================================ */
+const logEl = document.getElementById("log");
+function log(cls, text) {
+  const d = document.createElement("div"); d.className = cls; d.textContent = text;
+  logEl.appendChild(d); logEl.scrollTop = logEl.scrollHeight;
+}
+
+const gt = {
+  bridge: null, stopped: false, queue: [], ws: null,
+  reset() { this.stopped = false; this.queue = []; },
+  async step(id) {
+    if (this.stopped) throw new Error("__STOP__");
+    if (id && this.ws) this.ws.highlightBlock(id);
+    await new Promise(r => setTimeout(r, 20));      // gibt dem Browser Luft, Schleifen frieren nichts ein
+    if (this.stopped) throw new Error("__STOP__");
+  },
+  async send(status, color) { await this.bridge.send(status, color); },
+  async wait(sec) {
+    const end = performance.now() + sec * 1000;
+    while (performance.now() < end) { await this.step(null); }
+  },
+  poll(stone, status, color) {   // true, wenn seit der letzten Abfrage ein passendes Signal kam (wird verbraucht)
+    const i = this.queue.findIndex(s =>
+      (stone === 0 || s.stone === stone) && (status === 0 || s.status === status) && s.color === color);
+    if (i >= 0) { this.queue.splice(i, 1); return true; }
+    return false;
+  },
+  async waitFor(stone, status, color) { while (!this.poll(stone, status, color)) { await this.step(null); } },
+  log(x) { log("info", "▸ " + String(x)); }
+};
+
+/* ============================================================
+   4. Blöcke
+   ============================================================ */
+Blockly.defineBlocksWithJsonArray([
+  { type: "gt_send", message0: "sende Signal %1 Farbe %2",
+    args0: [{ type: "field_dropdown", name: "STATUS", options: STATUS },
+            { type: "field_dropdown", name: "COLOR", options: COLORS }],
+    previousStatement: null, nextStatement: null, colour: 20,
+    tooltip: "Sendet ein Signal über den Connect-Stein an die POWER-Steine." },
+  { type: "gt_wait", message0: "warte %1 Sekunden",
+    args0: [{ type: "input_value", name: "SEC", check: "Number" }],
+    previousStatement: null, nextStatement: null, colour: 20 },
+  { type: "gt_waitfor", message0: "warte auf Signal von %1 Status %2 Farbe %3",
+    args0: [{ type: "field_dropdown", name: "STONE", options: STONES },
+            { type: "field_dropdown", name: "STATUS", options: RX_STATUS },
+            { type: "field_dropdown", name: "COLOR", options: COLORS }],
+    previousStatement: null, nextStatement: null, colour: 20 },
+  { type: "gt_received", message0: "Signal von %1 Status %2 Farbe %3 empfangen?",
+    args0: [{ type: "field_dropdown", name: "STONE", options: STONES },
+            { type: "field_dropdown", name: "STATUS", options: RX_STATUS },
+            { type: "field_dropdown", name: "COLOR", options: COLORS }],
+    output: "Boolean", colour: 20,
+    tooltip: "Wahr, wenn seit der letzten Abfrage ein passendes Signal kam." },
+  { type: "gt_clear", message0: "Signalspeicher leeren",
+    previousStatement: null, nextStatement: null, colour: 20,
+    tooltip: "Vergisst alle bisher empfangenen, noch nicht abgefragten Signale." },
+  { type: "gt_log", message0: "schreibe %1 ins Protokoll",
+    args0: [{ type: "input_value", name: "TEXT" }],
+    previousStatement: null, nextStatement: null, colour: 160 }
+]);
+
+const G = Blockly.JavaScript;
+G.forBlock["gt_send"] = b => `await gt.send(${b.getFieldValue("STATUS")}, ${b.getFieldValue("COLOR")});\n`;
+G.forBlock["gt_wait"] = (b, g) => `await gt.wait(${g.valueToCode(b, "SEC", G.ORDER_NONE) || 1});\n`;
+G.forBlock["gt_waitfor"] = b => `await gt.waitFor(${b.getFieldValue("STONE")}, ${b.getFieldValue("STATUS")}, ${b.getFieldValue("COLOR")});\n`;
+G.forBlock["gt_received"] = b => [`gt.poll(${b.getFieldValue("STONE")}, ${b.getFieldValue("STATUS")}, ${b.getFieldValue("COLOR")})`, G.ORDER_FUNCTION_CALL];
+G.forBlock["gt_clear"] = () => "gt.queue.length = 0;\n";
+G.forBlock["gt_log"] = (b, g) => `gt.log(${g.valueToCode(b, "TEXT", G.ORDER_NONE) || "''"});\n`;
+G.forBlock["text_print"] = (b, g) => `gt.log(${g.valueToCode(b, "TEXT", G.ORDER_NONE) || "''"});\n`;
+
+G.STATEMENT_PREFIX = "await gt.step(%1);\n";
+G.INFINITE_LOOP_TRAP = "await gt.step(null);\n";
+
+const toolbox = {
+  kind: "categoryToolbox",
+  contents: [
+    { kind: "category", name: "GraviTrax", colour: "20", contents: [
+      { kind: "block", type: "gt_send" },
+      { kind: "block", type: "gt_wait", inputs: { SEC: { shadow: { type: "math_number", fields: { NUM: 1 } } } } },
+      { kind: "block", type: "gt_waitfor" },
+      { kind: "block", type: "gt_received" },
+      { kind: "block", type: "gt_clear" },
+      { kind: "block", type: "gt_log", inputs: { TEXT: { shadow: { type: "text", fields: { TEXT: "Hallo" } } } } }
+    ]},
+    { kind: "category", name: "Wenn / Sonst", colour: "210", contents: [
+      { kind: "block", type: "controls_if" },
+      { kind: "block", type: "controls_if", extraState: { hasElse: true } },
+      { kind: "block", type: "logic_compare" },
+      { kind: "block", type: "logic_operation" },
+      { kind: "block", type: "logic_negate" },
+      { kind: "block", type: "logic_boolean" }
+    ]},
+    { kind: "category", name: "Schleifen", colour: "120", contents: [
+      { kind: "block", type: "controls_repeat_ext", inputs: { TIMES: { shadow: { type: "math_number", fields: { NUM: 3 } } } } },
+      { kind: "block", type: "controls_whileUntil" },
+      { kind: "block", type: "controls_for", inputs: {
+          FROM: { shadow: { type: "math_number", fields: { NUM: 1 } } },
+          TO:   { shadow: { type: "math_number", fields: { NUM: 5 } } },
+          BY:   { shadow: { type: "math_number", fields: { NUM: 1 } } } } },
+      { kind: "block", type: "controls_flow_statements" }
+    ]},
+    { kind: "category", name: "Mathe", colour: "230", contents: [
+      { kind: "block", type: "math_number" },
+      { kind: "block", type: "math_arithmetic" },
+      { kind: "block", type: "math_random_int", inputs: {
+          FROM: { shadow: { type: "math_number", fields: { NUM: 1 } } },
+          TO:   { shadow: { type: "math_number", fields: { NUM: 3 } } } } }
+    ]},
+    { kind: "category", name: "Variablen", colour: "330", custom: "VARIABLE" },
+    { kind: "category", name: "Text", colour: "160", contents: [
+      { kind: "block", type: "text" },
+      { kind: "block", type: "text_print" }
+    ]}
+  ]
+};
+
+const ws = Blockly.inject("blocklyDiv", {
+  toolbox, trashcan: true, sounds: false, media: "https://cdn.jsdelivr.net/npm/blockly@11.2.2/media/", zoom: { controls: true, wheel: true, startScale: 0.9 },
+  grid: { spacing: 24, length: 2, colour: "#e5e0d4", snap: true }
+});
+gt.ws = ws;
+
+/* ---- Startprogramm (Beispiel), damit man gleich etwas sieht ---- */
+(function loadExample() {
+  const num = n => ({ shadow: { type: "math_number", fields: { NUM: n } } });
+  const txt = t => ({ shadow: { type: "text", fields: { TEXT: t } } });
+  const logBlock = t => ({ block: { type: "gt_log", inputs: { TEXT: txt(t) } } });
+  const ifBlock = {
+    type: "controls_if", extraState: { hasElse: true },
+    inputs: {
+      IF0:  { block: { type: "gt_received", fields: { STATUS: "0", COLOR: "2" } } },
+      DO0:  logBlock("grünes Signal kam"),
+      ELSE: logBlock("kein grünes Signal")
+    }
+  };
+  const waitBlock = { type: "gt_wait", inputs: { SEC: num(2) }, next: { block: ifBlock } };
+  const sendBlock = { type: "gt_send", fields: { STATUS: "1", COLOR: "1" }, next: { block: waitBlock } };
+  const repeat = { type: "controls_repeat_ext", x: 30, y: 30,
+    inputs: { TIMES: num(3), DO: { block: sendBlock } } };
+  Blockly.serialization.workspaces.load({ blocks: { languageVersion: 0, blocks: [repeat] } }, ws);
+})();
+
+/* ============================================================
+   5. Steuerung / UI
+   ============================================================ */
+const $ = id => document.getElementById(id);
+let bridge = null, running = false;
+
+for (const [n, v] of STONES.slice(1)) $("simStone").add(new Option(n, v));
+for (const [n, v] of RX_STATUS) $("simStatus").add(new Option(n, v));
+for (const [n, v] of COLORS) $("simColor").add(new Option(n, v));
+
+function setStatus(text, on) { $("status").textContent = text; $("status").classList.toggle("on", !!on); }
+
+function makeBridge() {
+  const b = $("mode").value === "sim" ? new SimBridge(log) : new BleBridge(log);
+  b.onSignal = (status, color, stone) => gt.queue.push({ status, color, stone });
+  b.onDisconnect = () => { setStatus("getrennt", false); $("btnConnect").textContent = "Verbinden"; };
+  return b;
+}
+
+$("mode").addEventListener("change", async () => {
+  if (bridge) await bridge.disconnect();
+  bridge = null; setStatus("nicht verbunden", false);
+  $("btnConnect").textContent = "Verbinden";
+  $("sim").classList.toggle("show", $("mode").value === "sim");
+});
+$("sim").classList.add("show");
+
+$("btnConnect").addEventListener("click", async () => {
+  try {
+    if (bridge && bridge.connected) {
+      await bridge.disconnect(); bridge = null;
+      setStatus("nicht verbunden", false); $("btnConnect").textContent = "Verbinden"; return;
+    }
+    bridge = makeBridge();
+    setStatus("verbinde …", false);
+    await bridge.connect();
+    setStatus($("mode").value === "sim" ? "Simulation aktiv" : "verbunden", true);
+    $("btnConnect").textContent = "Trennen";
+  } catch (e) {
+    bridge = null; setStatus("Fehler", false); log("err", String(e.message || e));
+  }
+});
+
+$("btnSimSend").addEventListener("click", () => {
+  if (bridge instanceof SimBridge && bridge.connected) bridge.inject(+$("simStatus").value, +$("simColor").value, +$("simStone").value);
+  else log("err", "Erst „Verbinden“ drücken (Simulation).");
+});
+
+$("btnRun").addEventListener("click", async () => {
+  if (running) return;
+  if (!bridge || !bridge.connected) { log("err", "Erst verbinden."); return; }
+  const code = G.workspaceToCode(ws);
+  gt.bridge = bridge; gt.reset(); running = true;
+  $("btnRun").disabled = true; $("btnStop").disabled = false;
+  log("info", "— Programm startet —");
+  try {
+    const fn = new Function("gt", "return (async () => {\n" + code + "\n})();");
+    await fn(gt);
+    log("info", "— Programm beendet —");
+  } catch (e) {
+    if (e && e.message === "__STOP__") log("info", "— gestoppt —");
+    else log("err", "Fehler: " + (e && e.message || e));
+  } finally {
+    running = false; ws.highlightBlock(null);
+    $("btnRun").disabled = false; $("btnStop").disabled = true;
+  }
+});
+$("btnStop").addEventListener("click", () => { gt.stopped = true; });
+
+/* ============================================================
+   6. Speichern und Laden
+      - Autosave: letzter Stand wird automatisch im Browser gemerkt
+      - Benannte Programme im Browser (localStorage)
+      - Export/Import als .json-Datei (funktioniert auch zum Übertragen aufs iPad)
+   ============================================================ */
+const STORE_KEY = "gtb_programs", AUTO_KEY = "gtb_autosave";
+function storeGet(key, fallback) {
+  try { const v = localStorage.getItem(key); return v ? JSON.parse(v) : fallback; } catch (e) { return fallback; }
+}
+function storeSet(key, val) {
+  try { localStorage.setItem(key, JSON.stringify(val)); return true; }
+  catch (e) { log("err", "Browser-Speicher nicht verfügbar – bitte „⬇ Datei“ zum Sichern benutzen."); return false; }
+}
+function currentState() { return Blockly.serialization.workspaces.save(ws); }
+function loadState(state) {
+  if (running) { log("err", "Erst stoppen, dann laden."); return false; }
+  try { Blockly.Events.disable(); ws.clear(); Blockly.serialization.workspaces.load(state, ws); }
+  catch (e) { log("err", "Programm konnte nicht geladen werden: " + e.message); return false; }
+  finally { Blockly.Events.enable(); }
+  return true;
+}
+function refreshList(selectName) {
+  const progs = storeGet(STORE_KEY, {});
+  const sel = $("progList"); sel.length = 1;
+  Object.keys(progs).sort((a, b) => a.localeCompare(b, "de")).forEach(n => sel.add(new Option(n, n)));
+  if (selectName) sel.value = selectName;
+}
+$("btnSave").addEventListener("click", () => {
+  let name = prompt("Name des Programms:", $("progList").value || "Mein Programm");
+  if (!name) return; name = name.trim(); if (!name) return;
+  const progs = storeGet(STORE_KEY, {});
+  if (progs[name] && !confirm("„" + name + "“ überschreiben?")) return;
+  progs[name] = currentState();
+  if (storeSet(STORE_KEY, progs)) { refreshList(name); log("info", "Gespeichert: " + name); }
+});
+$("btnLoad").addEventListener("click", () => {
+  const name = $("progList").value; if (!name) { log("err", "Erst ein Programm in der Liste wählen."); return; }
+  const progs = storeGet(STORE_KEY, {});
+  if (progs[name] && loadState(progs[name])) log("info", "Geladen: " + name);
+});
+$("btnDelete").addEventListener("click", () => {
+  const name = $("progList").value; if (!name) return;
+  if (!confirm("„" + name + "“ löschen?")) return;
+  const progs = storeGet(STORE_KEY, {}); delete progs[name]; storeSet(STORE_KEY, progs); refreshList();
+  log("info", "Gelöscht: " + name);
+});
+$("btnExport").addEventListener("click", () => {
+  const name = ($("progList").value || "gravitrax-programm").replace(/[^\w\- äöüÄÖÜß]/g, "_");
+  const blob = new Blob([JSON.stringify(currentState(), null, 1)], { type: "application/json" });
+  const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = name + ".json";
+  document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+});
+$("btnImport").addEventListener("click", () => $("fileImport").click());
+$("fileImport").addEventListener("change", async e => {
+  const f = e.target.files[0]; e.target.value = ""; if (!f) return;
+  try { if (loadState(JSON.parse(await f.text()))) log("info", "Datei geladen: " + f.name); }
+  catch (err) { log("err", "Keine gültige Programmdatei."); }
+});
+
+// Autosave (leicht verzögert, nur bei echten Änderungen)
+let autoTimer = null;
+ws.addChangeListener(ev => {
+  if (ev.isUiEvent || ev.type === Blockly.Events.FINISHED_LOADING) return;
+  clearTimeout(autoTimer); autoTimer = setTimeout(() => storeSet(AUTO_KEY, currentState()), 400);
+});
+refreshList();
+{ const auto = storeGet(AUTO_KEY, null); if (auto && auto.blocks) loadState(auto); }
+
+/* ============================================================
+   7. Lernbeispiele (für Kinder ohne Programmierkenntnisse)
+      Aufbau der Bahn: Starter (rot) setzt eine Murmel in Gang, sie rollt
+      über den Trigger (grün). Die Farben im Block müssen zu den Farben
+      eingestellt an den Steinen passen.
+   ============================================================ */
+const EX = (() => {
+  const num = n => ({ shadow: { type: "math_number", fields: { NUM: n } } });
+  const txt = t => ({ shadow: { type: "text", fields: { TEXT: t } } });
+  const chain = (...bs) => { for (let i = 0; i < bs.length - 1; i++) bs[i].next = { block: bs[i + 1] }; return bs[0]; };
+  const send = (status, color) => ({ type: "gt_send", fields: { STATUS: String(status), COLOR: String(color) } });
+  const wait = sec => ({ type: "gt_wait", inputs: { SEC: num(sec) } });
+  const log = t => ({ type: "gt_log", inputs: { TEXT: txt(t) } });
+  const logVar = id => ({ type: "gt_log", inputs: { TEXT: { block: getVar(id) } } });
+  const clear = () => ({ type: "gt_clear" });
+  const trigger = color => ({ type: "gt_received", fields: { STONE: "1", STATUS: "0", COLOR: String(color) } });
+  const repeat = (n, body) => ({ type: "controls_repeat_ext", inputs: { TIMES: num(n), DO: { block: body } } });
+  const forCount = (id, from, to, body) => ({ type: "controls_for", fields: { VAR: { id } },
+    inputs: { FROM: num(from), TO: num(to), BY: num(1), DO: { block: body } } });
+  const forever = body => ({ type: "controls_whileUntil", fields: { MODE: "WHILE" },
+    inputs: { BOOL: { block: { type: "logic_boolean", fields: { BOOL: "TRUE" } } }, DO: { block: body } } });
+  const ifElse = (cond, thenB, elseB) => ({ type: "controls_if", extraState: elseB ? { hasElse: true } : undefined,
+    inputs: Object.assign({ IF0: { block: cond }, DO0: { block: thenB } }, elseB ? { ELSE: { block: elseB } } : {}) });
+  const setVar = (id, n) => ({ type: "variables_set", fields: { VAR: { id } }, inputs: { VALUE: num(n) } });
+  const addVar = id => ({ type: "math_change", fields: { VAR: { id } }, inputs: { DELTA: num(1) } });
+  const getVar = id => ({ type: "variables_get", fields: { VAR: { id } } });
+  const prog = (first, vars) => ({ blocks: { languageVersion: 0, blocks: [Object.assign(first, { x: 30, y: 30 })] },
+    variables: (vars || []).map(([id, name]) => ({ id, name })) });
+  const S = 1, R = 1, G = 2, CANNON = 7;   // Starter-Status, Farbe rot, Farbe grün, Kanone
+
+  return [
+    { title: "1 · Schleife: Starter alle 3 Sekunden",
+      hint: `<p><b>Was passiert?</b> Der Starter setzt 5 Murmeln hintereinander in Gang, immer mit 3 Sekunden Pause dazwischen.</p>
+             <p><b>Neu hier:</b> Die <b>Wiederhole-Schleife</b> macht alles, was drin steckt, mehrmals. So musst du die Blöcke nicht fünfmal hinlegen.</p>
+             <p><b>Probier aus:</b> Ändere die 5 oder die 3 Sekunden.</p>`,
+      state: prog(repeat(5, chain(send(S, R), wait(3)))) },
+
+    { title: "2 · Zählschleife: Murmeln mitzählen",
+      hint: `<p><b>Was passiert?</b> Wie vorher, aber der Computer <b>zählt mit</b> und schreibt die Nummer ins Protokoll.</p>
+             <p><b>Neu hier:</b> Die <b>Zähl-Schleife</b> hat eine <b>Variable</b> (hier „Murmel"). Sie springt von 1 bis 5 und wird bei jeder Runde um 1 größer.</p>
+             <p><b>Probier aus:</b> Zähle von 1 bis 10.</p>`,
+      state: prog(forCount("v_murmel", 1, 5, chain(send(S, R), wait(3), logVar("v_murmel"))), [["v_murmel", "Murmel"]]) },
+
+    { title: "3 · Wenn / Sonst: Hat die Murmel den Trigger erreicht?",
+      hint: `<p><b>Was passiert?</b> Der Starter lässt eine Murmel rollen. Nach 3 Sekunden prüft das Programm: Hat der <b>Trigger</b> ein grünes Signal geschickt?</p>
+             <p><b>Neu hier:</b> <b>Wenn / Sonst</b>: „Wenn etwas stimmt, tu das eine – sonst tu das andere." Der Block „Signalspeicher leeren" vergisst alte Signale, damit nur das neue zählt.</p>
+             <p><b>Probier aus:</b> Halte die Murmel an und schau, was dann im Protokoll steht. Brauchst du mehr Zeit, erhöhe die 3 Sekunden.</p>`,
+      state: prog(repeat(5, chain(clear(), send(S, R), wait(3),
+        ifElse(trigger(G), log("Treffer! Die Murmel war am Trigger."), log("Daneben – kein Signal vom Trigger."))))) },
+
+    { title: "4 · Variable: Punkte zählen",
+      hint: `<p><b>Was passiert?</b> Das Programm hat einen <b>Zähler</b> namens „punkte". Er startet bei 0 und wird nach jeder Murmel um 1 größer.</p>
+             <p><b>Neu hier:</b> Eine <b>Variable</b> ist wie eine Schachtel mit einem Namen, in der sich das Programm eine Zahl merkt. „Setze … auf 0" leert die Schachtel, „ändere … um 1" zählt weiter.</p>
+             <p><b>Probier aus:</b> Ändere die 1 auf 2. Was ändert sich?</p>`,
+      state: prog(chain(setVar("v_punkte", 0),
+        repeat(5, chain(send(S, R), wait(3), addVar("v_punkte"), logVar("v_punkte")))), [["v_punkte", "punkte"]]) },
+
+    { title: "5 · Alles zusammen: Treffer zählen",
+      hint: `<p><b>Was passiert?</b> 5 Murmeln laufen los. Jedes Mal, wenn der Trigger ein grünes Signal schickt, gibt es einen <b>Treffer</b>. Am Ende steht die Zahl im Protokoll.</p>
+             <p><b>Hier arbeiten alle drei zusammen:</b> <b>Schleife</b> (5-mal), <b>Wenn / Sonst</b> (Treffer oder nicht) und <b>Variable</b> (Treffer zählen).</p>
+             <p><b>Probier aus:</b> Wie viele Treffer schaffst du, wenn du den Weg der Murmel veränderst?</p>`,
+      state: prog(chain(setVar("v_treffer", 0),
+        repeat(5, chain(clear(), send(S, R), wait(3),
+          ifElse(trigger(G), chain(addVar("v_treffer"), log("Treffer!")), log("Daneben")))),
+        log("Fertig! Treffer insgesamt:"), logVar("v_treffer")), [["v_treffer", "treffer"]]) },
+
+    { title: "6 · Wenn Trigger, dann Kanone (Dauerschleife)",
+      hint: `<p><b>Was passiert?</b> Das Programm wartet immer wieder darauf, dass der Trigger ein grünes Signal sendet. Sobald das passiert, feuert die Kanone.</p>
+             <p><b>Neu hier:</b> <b>Wiederhole solange wahr</b> läuft ohne Ende, bis du auf <b>■ Stopp</b> drückst. Das <b>Wenn</b> darin ist wie ein Wächter, der ständig nachschaut.</p>
+             <p><b>Probier aus:</b> Löse den Trigger von Hand aus. Wenn du magst, füge eine Pause ein.</p>`,
+      state: prog(chain(clear(), forever(ifElse(trigger(G), chain(log("Trigger! Kanone feuert."), send(CANNON, R)))))) }
+  ];
+})();
+
+(function setupExamples() {
+  const sel = $("exampleList");
+  EX.forEach((e, i) => sel.add(new Option(e.title, String(i))));
+  sel.addEventListener("change", () => {
+    const i = sel.value; if (i === "") return;
+    const ex = EX[+i];
+    if (running) { log("err", "Erst stoppen, dann ein Beispiel laden."); sel.value = ""; return; }
+    if (ws.getAllBlocks(false).length > 0 &&
+        !confirm("Das aktuelle Programm wird durch das Beispiel ersetzt. Tipp: erst mit „Speichern“ sichern. Weiter?")) { sel.value = ""; return; }
+    if (loadState(JSON.parse(JSON.stringify(ex.state)))) {
+      $("hint").innerHTML = "<p><b>" + ex.title + "</b></p>" + ex.hint;
+      $("hintBox").style.display = "block";
+      storeSet(AUTO_KEY, currentState());
+      log("info", "Beispiel geladen: " + ex.title);
+    }
+    sel.value = "";
+  });
+})();
+
+window.__gt = { gt, ws, G, log, getBridge: () => bridge };   // für automatisierte Tests
+</script>
+</body>
+</html>
